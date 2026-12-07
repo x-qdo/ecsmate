@@ -2,8 +2,10 @@ package config
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"cuelang.org/go/cue"
 
@@ -279,6 +281,9 @@ type Service struct {
 	EnableExecuteCommand             bool
 	HealthCheckGracePeriodSeconds    int
 	HealthCheckGracePeriodSecondsSet bool
+	Tags                             map[string]string `json:",omitempty" yaml:",omitempty"`
+	PropagateTags                    string            `json:",omitempty" yaml:",omitempty"`
+	EnableECSManagedTags             *bool             `json:",omitempty" yaml:",omitempty"`
 	NetworkConfiguration             *NetworkConfiguration
 	LoadBalancers                    []LoadBalancer
 	ServiceRegistries                []ServiceRegistry
@@ -1154,6 +1159,52 @@ func parseContainerDefinition(v cue.Value) (ContainerDefinition, error) {
 	return cd, nil
 }
 
+var ecsTagText = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+@-]*$`)
+
+func validateECSTagText(text string, minLength, maxLength int) error {
+	if length := utf8.RuneCountInString(text); length < minLength || length > maxLength {
+		return fmt.Errorf("length must be between %d and %d characters", minLength, maxLength)
+	}
+	if strings.HasPrefix(strings.ToLower(text), "aws:") {
+		return fmt.Errorf("the aws: prefix is reserved")
+	}
+	if !ecsTagText.MatchString(text) {
+		return fmt.Errorf("contains characters that ECS does not allow")
+	}
+	return nil
+}
+
+func (s *Service) validateTags(allowSSMReferences bool) error {
+	if len(s.Tags) > 50 {
+		return fmt.Errorf("at most 50 service tags are allowed")
+	}
+	for key, value := range s.Tags {
+		if err := validateECSTagText(key, 1, 128); err != nil {
+			return fmt.Errorf("tag key %q: %w", key, err)
+		}
+		if HasSSMReferences(value) {
+			if allowSSMReferences {
+				continue
+			}
+			return fmt.Errorf("tag %q has an unresolved SSM reference", key)
+		}
+		if err := validateECSTagText(value, 0, 256); err != nil {
+			return fmt.Errorf("tag %q value: %w", key, err)
+		}
+	}
+	return nil
+}
+
+// ValidateResolvedServiceTags checks the service tags that will be sent to ECS.
+func (m *Manifest) ValidateResolvedServiceTags() error {
+	for name, svc := range m.Services {
+		if err := svc.validateTags(false); err != nil {
+			return fmt.Errorf("service %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 func parseService(name string, v cue.Value) (Service, error) {
 	svc := Service{Name: name}
 
@@ -1175,6 +1226,24 @@ func parseService(name string, v cue.Value) (Service, error) {
 	if grace, err := ExtractInt(v, "healthCheckGracePeriodSeconds"); err == nil {
 		svc.HealthCheckGracePeriodSeconds = int(grace)
 		svc.HealthCheckGracePeriodSecondsSet = true
+	}
+	if pt, set, err := extractOptionalString(v, "propagateTags"); err != nil {
+		return svc, fmt.Errorf("propagateTags: %w", err)
+	} else if set {
+		svc.PropagateTags = pt
+	}
+	if managed, set, err := extractOptionalBool(v, "enableECSManagedTags"); err != nil {
+		return svc, fmt.Errorf("enableECSManagedTags: %w", err)
+	} else if set {
+		svc.EnableECSManagedTags = &managed
+	}
+	if tags := v.LookupPath(cue.ParsePath("tags")); tags.Exists() {
+		if err := tags.Decode(&svc.Tags); err != nil {
+			return svc, fmt.Errorf("tags: %w", err)
+		}
+		if err := svc.validateTags(true); err != nil {
+			return svc, err
+		}
 	}
 
 	// Parse capacity provider strategy

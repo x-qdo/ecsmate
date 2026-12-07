@@ -10,7 +10,6 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/x-qdo/ecsmate/internal/aws"
-	"github.com/x-qdo/ecsmate/internal/config"
 	"github.com/x-qdo/ecsmate/internal/log"
 )
 
@@ -54,7 +53,7 @@ func runTemplate(cmd *cobra.Command, args []string) error {
 	ctx := context.Background()
 
 	// Initialize SSM client for parameter resolution
-	var ssmClient config.SSMResolver
+	var ssmClient *aws.SSMClient
 	if !opts.NoSSM {
 		client, err := aws.NewSSMClient(ctx, opts.Region)
 		if err != nil {

@@ -67,17 +67,41 @@ func (c *ECSClient) RegisterTaskDefinition(ctx context.Context, input *ecs.Regis
 }
 
 func (c *ECSClient) DescribeServices(ctx context.Context, services []string) ([]types.Service, error) {
-	log.Debug("describing services", "cluster", c.cluster, "services", services)
+	return c.describeServices(ctx, services)
+}
 
+func (c *ECSClient) DescribeServicesWithTags(ctx context.Context, services []string) ([]types.Service, error) {
+	return c.describeServices(ctx, services, types.ServiceFieldTags)
+}
+
+func (c *ECSClient) describeServices(ctx context.Context, services []string, include ...types.ServiceField) ([]types.Service, error) {
+	log.Debug("describing services", "cluster", c.cluster, "services", services, "include", include)
 	out, err := c.client.DescribeServices(ctx, &ecs.DescribeServicesInput{
 		Cluster:  aws.String(c.cluster),
 		Services: services,
+		Include:  include,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to describe services: %w", err)
 	}
 
 	return out.Services, nil
+}
+
+// TagResource adds or overwrites tags on an ECS resource. It never removes one.
+func (c *ECSClient) TagResource(ctx context.Context, resourceArn string, tags []types.Tag) error {
+	if len(tags) == 0 {
+		return nil
+	}
+	log.Debug("tagging ECS resource", "arn", resourceArn, "count", len(tags))
+
+	if _, err := c.client.TagResource(ctx, &ecs.TagResourceInput{
+		ResourceArn: aws.String(resourceArn),
+		Tags:        tags,
+	}); err != nil {
+		return fmt.Errorf("failed to tag %s: %w", resourceArn, err)
+	}
+	return nil
 }
 
 func (c *ECSClient) DescribeClusterArn(ctx context.Context, cluster string) (string, error) {

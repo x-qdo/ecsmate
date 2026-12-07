@@ -165,7 +165,7 @@ func runDiff(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func loadManifest(ctx context.Context, opts *GlobalOptions, ssmResolver config.SSMResolver) (*config.Manifest, error) {
+func loadManifest(ctx context.Context, opts *GlobalOptions, ssmResolver *aws.SSMClient) (*config.Manifest, error) {
 	loader := config.NewCUELoader()
 
 	evaluated, err := loader.LoadManifest(opts.ManifestPath, opts.ValueFiles, opts.SetValues)
@@ -205,6 +205,9 @@ type AWSClients struct {
 }
 
 func initAWSClients(ctx context.Context, opts *GlobalOptions, manifest *config.Manifest) (*AWSClients, error) {
+	if err := manifest.ValidateResolvedServiceTags(); err != nil {
+		return nil, err
+	}
 	clients := &AWSClients{}
 
 	cluster := opts.Cluster

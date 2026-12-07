@@ -41,7 +41,7 @@ func ResolveSSMReferences(ctx context.Context, manifest *Manifest, resolver SSMR
 	// Replace references with values
 	replaceSSMReferences(manifest, values)
 
-	return nil
+	return manifest.ValidateResolvedServiceTags()
 }
 
 // collectSSMReferences finds all SSM references in a manifest
@@ -116,6 +116,9 @@ func collectFromTaskDef(td *TaskDefinition, refs map[string]struct{}) {
 
 func collectFromService(svc *Service, refs map[string]struct{}) {
 	collectFromString(svc.Cluster, refs)
+	for _, value := range svc.Tags {
+		collectFromString(value, refs)
+	}
 	if svc.NetworkConfiguration != nil {
 		for _, s := range svc.NetworkConfiguration.Subnets {
 			collectFromString(s, refs)
@@ -247,6 +250,9 @@ func replaceInTaskDef(td *TaskDefinition, values map[string]string) {
 
 func replaceInService(svc *Service, values map[string]string) {
 	svc.Cluster = replaceInString(svc.Cluster, values)
+	for key, value := range svc.Tags {
+		svc.Tags[key] = replaceInString(value, values)
+	}
 	if svc.NetworkConfiguration != nil {
 		// Replace SSM refs and split comma-separated values (for StringList params)
 		svc.NetworkConfiguration.Subnets = replaceAndSplit(svc.NetworkConfiguration.Subnets, values)

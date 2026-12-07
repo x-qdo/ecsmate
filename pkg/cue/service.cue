@@ -11,6 +11,14 @@ package schema
 	enableExecuteCommand:  bool | *true
 	healthCheckGracePeriodSeconds?: int & >=0
 
+	// Tags on the ECS service. With propagateTags "SERVICE" every task the
+	// service starts carries them too, which is what cost allocation needs.
+	// The deploying role needs ecs:TagResource for these.
+	tags?:                 [string]: string
+	propagateTags?:        "SERVICE" | "TASK_DEFINITION" | "NONE"
+	// Adds aws:ecs:serviceName and aws:ecs:clusterName to every task.
+	enableECSManagedTags?: bool
+
 	networkConfiguration?: #NetworkConfiguration
 	loadBalancers?: [...#LoadBalancer]
 	serviceRegistries?: [...#ServiceRegistry]

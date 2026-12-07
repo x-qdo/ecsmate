@@ -326,6 +326,28 @@ services: {
 }
 ```
 
+For per-tenant Fargate cost allocation, configure the service and activate the
+`Tenant` cost allocation tag in AWS Billing.
+
+```cue
+web: {
+  tags: { Tenant: "acme", Environment: "prod" }
+  propagateTags: "SERVICE"     // copy the service's tags onto every task it starts
+  enableECSManagedTags: true   // add aws:ecs:serviceName and aws:ecs:clusterName
+}
+```
+All three fields are optional. `propagateTags: "SERVICE"` copies service tags
+to newly launched tasks. Use `"TASK_DEFINITION"` to copy task definition tags
+or `"NONE"` to disable propagation. ECS-managed tags add AWS cluster and service
+labels and are optional for tenant billing.
+
+On an existing service, ecsmate writes missing or changed tags before starting
+any requested rollout. Changing propagation or ECS-managed tagging replaces
+the tasks. A tag-only edit updates the service in place and preserves tags the
+manifest omits. Running tasks keep their original tags until replacement.
+Writing service tags requires `ecs:TagResource` on the service.
+[IAM policy examples](docs/iam-policy.md)
+
 ### Scheduled tasks
 Scheduled tasks are created via EventBridge Scheduler. When scheduled tasks are
 present, ecsmate ensures an EventBridge role exists for the scheduler.

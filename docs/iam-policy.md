@@ -44,6 +44,12 @@ Required for all ecsmate operations (`diff`, `apply`, `status`, `rollback`):
       "Resource": "*"
     },
     {
+      "Sid": "TagECSServices",
+      "Effect": "Allow",
+      "Action": "ecs:TagResource",
+      "Resource": "arn:aws:ecs:*:*:service/*"
+    },
+    {
       "Sid": "ApplicationAutoScaling",
       "Effect": "Allow",
       "Action": [
@@ -323,6 +329,12 @@ Replace placeholders with actual values:
       ]
     },
     {
+      "Sid": "TagECSServices",
+      "Effect": "Allow",
+      "Action": "ecs:TagResource",
+      "Resource": "arn:aws:ecs:REGION:ACCOUNT_ID:service/CLUSTER_NAME/*"
+    },
+    {
       "Sid": "ECSTaskDefinitions",
       "Effect": "Allow",
       "Action": "ecs:RegisterTaskDefinition",
@@ -484,6 +496,7 @@ Replace placeholders with actual values:
 ## Notes
 
 - Ingress requires `elasticloadbalancing:DescribeTags` for ownership checks and `elasticloadbalancing:AddTags` when creating both target groups and listener rules. Missing tag permissions fail the operation; ECSMate does not fall back to creating untagged resources.
+- Deployments that write service tags need `ecs:TagResource` on the target service ARNs. The grant must cover tagging during `CreateService` and direct tag writes to existing services. Changing only `propagateTags` or `enableECSManagedTags` uses the ordinary ECS service permissions.
 - `ecs:RegisterTaskDefinition` cannot be resource-scoped (AWS limitation)
 - `application-autoscaling` permissions cannot be resource-scoped (AWS limitation)
 - `iam:PassRole` is required for ECS task execution roles and EventBridge Scheduler

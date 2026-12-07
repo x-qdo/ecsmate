@@ -77,6 +77,7 @@ func TestResolveSSMReferences(t *testing.T) {
 		params: map[string]string{
 			"/app/role-arn":  "arn:aws:iam::123:role/MyRole",
 			"/app/cluster":   "production-cluster",
+			"/app/tenant":    "acme",
 			"/app/subnet-1":  "subnet-abc123",
 			"/app/sg-1":      "sg-def456",
 			"/app/image-tag": "v1.2.3",
@@ -125,6 +126,7 @@ func TestResolveSSMReferences(t *testing.T) {
 			"web": {
 				Name:    "web",
 				Cluster: "{{ssm:/app/cluster}}",
+				Tags:    map[string]string{"Tenant": "customer-{{ssm:/app/tenant}}"},
 				NetworkConfiguration: &NetworkConfiguration{
 					Subnets:        []string{"{{ssm:/app/subnet-1}}"},
 					SecurityGroups: []string{"{{ssm:/app/sg-1}}"},
@@ -165,6 +167,9 @@ func TestResolveSSMReferences(t *testing.T) {
 	if svc.Cluster != "production-cluster" {
 		t.Errorf("Cluster not resolved, got %q", svc.Cluster)
 	}
+	if svc.Tags["Tenant"] != "customer-acme" {
+		t.Errorf("Tenant tag not resolved, got %q", svc.Tags["Tenant"])
+	}
 
 	if svc.NetworkConfiguration.Subnets[0] != "subnet-abc123" {
 		t.Errorf("Subnet not resolved, got %q", svc.NetworkConfiguration.Subnets[0])
@@ -172,6 +177,25 @@ func TestResolveSSMReferences(t *testing.T) {
 
 	if svc.NetworkConfiguration.SecurityGroups[0] != "sg-def456" {
 		t.Errorf("SecurityGroup not resolved, got %q", svc.NetworkConfiguration.SecurityGroups[0])
+	}
+}
+
+func TestResolveSSMReferencesRejectsInvalidServiceTag(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		params map[string]string
+	}{
+		{"missing parameter", nil},
+		{"invalid after substitution", map[string]string{"/tenant": "invalid,tenant"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Manifest{Services: map[string]Service{
+				"web": {Tags: map[string]string{"Tenant": "{{ssm:/tenant}}"}},
+			}}
+			if err := ResolveSSMReferences(context.Background(), m, &mockSSMResolver{params: tc.params}); err == nil {
+				t.Fatal("expected invalid or unresolved Tenant tag to fail")
+			}
+		})
 	}
 }
 
