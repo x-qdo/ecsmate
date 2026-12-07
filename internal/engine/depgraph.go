@@ -152,7 +152,9 @@ func (g *DependencyGraph) propagateToDependent(nodeID string, change *Change, ch
 	node, _ := g.GetNode(nodeID)
 
 	for _, depID := range dependents {
-		if _, exists := changes[depID]; exists {
+		// Metadata drift still needs to be applied when a dependency also
+		// requires deploying the same service (including a hook task definition).
+		if existing := changes[depID]; existing != nil && existing.Action != string(resources.ServiceActionTag) {
 			continue
 		}
 

@@ -67,7 +67,7 @@ func applyPropagatedChanges(state *resources.DesiredState, changes map[string]*C
 
 		switch nodeType {
 		case "Service":
-			if svc, ok := state.Services[nodeName]; ok && svc.Action == resources.ServiceActionNoop {
+			if svc, ok := state.Services[nodeName]; ok && !svc.Action.RequiresDeployment() {
 				// Services always need update when dependency changes (new task def revision, etc.)
 				svc.Action = serviceActionFromString(change.Action)
 				svc.PropagationReason = change.Reason
@@ -256,11 +256,13 @@ func (p *Planner) planServices(state *resources.DesiredState, plan *Plan) {
 			entry.Hooks = buildHooksList(svc.Desired)
 			plan.Summary.Creates++
 
-		case resources.ServiceActionUpdate:
+		case resources.ServiceActionUpdate, resources.ServiceActionTag:
 			entry.Type = diff.DiffTypeUpdate
 			entry.Current = buildServiceCurrentView(svc)
 			entry.Desired = buildServiceView(svc, ingress, state.TaskDefs, state.TargetGroups)
-			entry.Hooks = buildHooksList(svc.Desired)
+			if svc.Action.RequiresDeployment() {
+				entry.Hooks = buildHooksList(svc.Desired)
+			}
 			plan.Summary.Updates++
 
 		case resources.ServiceActionRecreate:
@@ -490,7 +492,7 @@ func (plan *Plan) HasImageOnlyChanges() bool {
 
 		case "Service":
 			svc, ok := plan.State.Services[entry.Name]
-			if !ok || svc.Desired == nil || entry.PropagationReason != taskDefinitionUpdatePropagationReason {
+			if !ok || svc.Desired == nil || entry.PropagationReason != taskDefinitionUpdatePropagationReason || svc.HasTagChanges() {
 				return false
 			}
 			if !imageOnlyTaskDefs[svc.Desired.TaskDefinition] {
@@ -758,6 +760,9 @@ type ServiceView struct {
 	LaunchType                    string                `json:"launchType,omitempty"`
 	EnableExecuteCommand          bool                  `json:"enableExecuteCommand"`
 	HealthCheckGracePeriodSeconds *int                  `json:"healthCheckGracePeriodSeconds,omitempty"`
+	Tags                          map[string]string     `json:"tags,omitempty"`
+	PropagateTags                 string                `json:"propagateTags,omitempty"`
+	EnableECSManagedTags          *bool                 `json:"enableECSManagedTags,omitempty"`
 	NetworkConfiguration          *NetworkConfigView    `json:"networkConfiguration,omitempty"`
 	LoadBalancers                 []LoadBalancerView    `json:"loadBalancers,omitempty"`
 	ServiceRegistries             []ServiceRegistryView `json:"serviceRegistries,omitempty"`
@@ -808,6 +813,9 @@ func buildServiceView(svc *resources.ServiceResource, ingress *config.Ingress, t
 		view.DesiredCount = svc.Desired.DesiredCount
 		view.LaunchType = svc.Desired.LaunchType
 		view.EnableExecuteCommand = svc.Desired.EnableExecuteCommand
+		view.Tags = svc.Desired.Tags
+		view.PropagateTags = svc.Desired.PropagateTags
+		view.EnableECSManagedTags = svc.Desired.EnableECSManagedTags
 		if svc.Desired.HealthCheckGracePeriodSecondsSet {
 			value := svc.Desired.HealthCheckGracePeriodSeconds
 			view.HealthCheckGracePeriodSeconds = &value
@@ -981,6 +989,24 @@ func buildServiceCurrentView(svc *resources.ServiceResource) ServiceView {
 		view.DesiredCount = int(svc.Current.DesiredCount)
 		view.LaunchType = string(svc.Current.LaunchType)
 		view.EnableExecuteCommand = svc.Current.EnableExecuteCommand
+		// Only the keys the manifest names, so tags others set do not show as a diff.
+		if svc.Desired != nil && len(svc.Desired.Tags) > 0 {
+			view.Tags = map[string]string{}
+			for _, t := range svc.Current.Tags {
+				if _, ok := svc.Desired.Tags[aws.ToString(t.Key)]; ok {
+					view.Tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
+				}
+			}
+		}
+		if svc.Desired != nil && svc.Desired.PropagateTags != "" {
+			view.PropagateTags = string(svc.Current.PropagateTags)
+			if view.PropagateTags == "" {
+				view.PropagateTags = "NONE"
+			}
+		}
+		if svc.Desired != nil && svc.Desired.EnableECSManagedTags != nil {
+			view.EnableECSManagedTags = aws.Bool(svc.Current.EnableECSManagedTags)
+		}
 		if svc.Desired != nil && svc.Desired.HealthCheckGracePeriodSecondsSet && svc.Current.HealthCheckGracePeriodSeconds != nil {
 			value := int(*svc.Current.HealthCheckGracePeriodSeconds)
 			view.HealthCheckGracePeriodSeconds = &value

@@ -595,6 +595,11 @@ func (e *Executor) deployServices(ctx context.Context, plan *ExecutionPlan) erro
 					return
 				}
 
+				if svc.Action == resources.ServiceActionTag {
+					e.tracker.CompleteTask(svc.Name, "tagged")
+					return
+				}
+
 				if !e.noWait {
 					if err := e.waitForService(ctx, svc); err != nil {
 						e.tracker.FailTask(svc.Name, err.Error())
@@ -1021,8 +1026,6 @@ func (e *Executor) resolveIngressTargetGroups(plan *ExecutionPlan, targetGroupAr
 		if !ok {
 			continue
 		}
-		previousAction := svc.Action
-		previousPropagationReason := svc.PropagationReason
 
 		desiredName := ""
 		desiredCluster := ""
@@ -1046,12 +1049,6 @@ func (e *Executor) resolveIngressTargetGroups(plan *ExecutionPlan, targetGroupAr
 		svc.Desired = new(config.Service)
 		*svc.Desired = updated
 		svc.RecalculateAction()
-		if svc.Action == resources.ServiceActionNoop &&
-			previousAction == resources.ServiceActionUpdate &&
-			previousPropagationReason != "" {
-			svc.Action = previousAction
-			svc.PropagationReason = previousPropagationReason
-		}
 	}
 }
 
@@ -1073,7 +1070,7 @@ func (e *Executor) runPreHooks(ctx context.Context, plan *ExecutionPlan, service
 		}
 
 		// Skip hooks if service is not being deployed
-		if svc.Action == resources.ServiceActionNoop {
+		if !svc.Action.RequiresDeployment() {
 			continue
 		}
 
@@ -1140,7 +1137,7 @@ func (e *Executor) runPostHooks(ctx context.Context, plan *ExecutionPlan, servic
 		}
 
 		// Skip hooks if service was not deployed
-		if svc.Action == resources.ServiceActionNoop {
+		if !svc.Action.RequiresDeployment() {
 			continue
 		}
 

@@ -516,7 +516,7 @@ func (s *DesiredState) Summary() Summary {
 		switch svc.Action {
 		case ServiceActionCreate:
 			summary.ServicesCreate++
-		case ServiceActionUpdate:
+		case ServiceActionUpdate, ServiceActionTag:
 			summary.ServicesUpdate++
 		case ServiceActionNoop:
 			summary.ServicesNoop++

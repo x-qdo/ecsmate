@@ -1,10 +1,13 @@
 package config
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	"cuelang.org/go/cue/cuecontext"
+	"gopkg.in/yaml.v3"
 )
 
 func TestParseContainerDefinition_RejectsNonConcreteFields(t *testing.T) {
@@ -891,6 +894,117 @@ func TestParseManifest_ServiceDependsOn(t *testing.T) {
 	}
 	if svc.DependsOn[0] != "db" || svc.DependsOn[1] != "cache" {
 		t.Errorf("unexpected dependencies: %v", svc.DependsOn)
+	}
+}
+
+func TestParseManifest_ServiceTags(t *testing.T) {
+	ctx := cuecontext.New()
+	value := ctx.CompileString(`{
+		name: "tags-app"
+		services: {
+			web: {
+				cluster: "test"
+				taskDefinition: "web"
+				desiredCount: 1
+				tags: {Tenant: "thf", "aws-style:key": "v"}
+				propagateTags: "SERVICE"
+				enableECSManagedTags: false
+			}
+			plain: {
+				cluster: "test"
+				taskDefinition: "web"
+				desiredCount: 1
+			}
+		}
+	}`)
+	if value.Err() != nil {
+		t.Fatalf("failed to compile CUE: %v", value.Err())
+	}
+	manifest, err := ParseManifest(value)
+	if err != nil {
+		t.Fatalf("failed to parse manifest: %v", err)
+	}
+
+	web := manifest.Services["web"]
+	if web.Tags["Tenant"] != "thf" || web.Tags["aws-style:key"] != "v" || len(web.Tags) != 2 {
+		t.Errorf("tags = %v", web.Tags)
+	}
+	if web.PropagateTags != "SERVICE" {
+		t.Errorf("propagateTags = %q", web.PropagateTags)
+	}
+	if web.EnableECSManagedTags == nil || *web.EnableECSManagedTags {
+		t.Error("enableECSManagedTags must preserve an explicit false")
+	}
+
+	plain := manifest.Services["plain"]
+	if plain.Tags != nil || plain.PropagateTags != "" || plain.EnableECSManagedTags != nil {
+		t.Errorf("a service without tag settings got some: %+v", plain)
+	}
+}
+
+func TestParseManifest_ServiceTagValidation(t *testing.T) {
+	var tooManyTags []string
+	for i := range 51 {
+		tooManyTags = append(tooManyTags, fmt.Sprintf("k%d: \"\"", i))
+	}
+	tests := []struct {
+		name, fields, wantErr string
+	}{
+		{"unresolved propagation", `propagateTags: "NONE" | "SERVICE"`, "propagateTags"},
+		{"unresolved managed flag", `enableECSManagedTags: bool`, "enableECSManagedTags"},
+		{"unresolved value", `tags: Tenant: string`, "tags"},
+		{"empty key", `tags: "": "tenant"`, "length"},
+		{"reserved key", `tags: "Aws:Tenant": "tenant"`, "reserved"},
+		{"reserved value", `tags: Tenant: "aWs:other"`, "reserved"},
+		{"invalid character", `tags: Tenant: "one,two"`, "characters"},
+		{"oversize key", fmt.Sprintf("tags: %q: \"test\"", strings.Repeat("a", 129)), "length"},
+		{"oversize value", fmt.Sprintf("tags: Tenant: %q", strings.Repeat("ä", 257)), "length"},
+		{"Unicode and empty value", fmt.Sprintf("tags: {%q: %q, empty: \"\"}", strings.Repeat("ä", 128), strings.Repeat("ä", 256)), ""},
+		{"SSM reference", `tags: Tenant: "tenant-{{ssm:/tenant}}"`, ""},
+		{"too many tags", "tags: {" + strings.Join(tooManyTags, ",") + "}", "50"},
+	}
+	ctx := cuecontext.New()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manifest := ctx.CompileString("services: web: {" + tt.fields + "}")
+			_, err := ParseManifest(manifest)
+			if (err != nil) != (tt.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("ParseManifest error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestServiceTemplatesPreserveOptionalTagFields(t *testing.T) {
+	for _, tt := range []struct {
+		name                                string
+		marshal                             func(any) ([]byte, error)
+		tagsKey, propagationKey, managedKey string
+	}{
+		{"JSON", json.Marshal, "Tags", "PropagateTags", "EnableECSManagedTags"},
+		{"YAML", yaml.Marshal, "tags", "propagatetags", "enableecsmanagedtags"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			disabled := false
+			for _, svc := range []Service{{}, {Tags: map[string]string{"Tenant": "acme"}, PropagateTags: "SERVICE", EnableECSManagedTags: &disabled}} {
+				encoded, err := tt.marshal(svc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fields map[string]any
+				if err := yaml.Unmarshal(encoded, &fields); err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range []string{tt.tagsKey, tt.propagationKey, tt.managedKey} {
+					if _, exists := fields[key]; exists != (svc.EnableECSManagedTags != nil) {
+						t.Errorf("unexpected presence of %s: %v", key, exists)
+					}
+				}
+				if svc.EnableECSManagedTags != nil && fields[tt.managedKey] != false {
+					t.Errorf("expected explicit false, got %v", fields[tt.managedKey])
+				}
+			}
+		})
 	}
 }
 

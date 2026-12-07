@@ -3,6 +3,7 @@ package resources
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -19,10 +20,16 @@ type ServiceAction string
 const (
 	ServiceActionCreate   ServiceAction = "CREATE"
 	ServiceActionUpdate   ServiceAction = "UPDATE"
+	ServiceActionTag      ServiceAction = "TAG"
 	ServiceActionDelete   ServiceAction = "DELETE"
 	ServiceActionRecreate ServiceAction = "RECREATE"
 	ServiceActionNoop     ServiceAction = "NOOP"
 )
+
+// RequiresDeployment reports whether to run deployment hooks and wait for ECS.
+func (a ServiceAction) RequiresDeployment() bool {
+	return a != ServiceActionNoop && a != ServiceActionTag
+}
 
 type AutoScalingAction string
 
@@ -222,7 +229,79 @@ func (r *ServiceResource) ToCreateInput() (*ecs.CreateServiceInput, error) {
 		Type: types.DeploymentControllerTypeEcs,
 	}
 
+	input.Tags = ecsTags(svc.Tags)
+	if svc.PropagateTags != "" {
+		input.PropagateTags = types.PropagateTags(svc.PropagateTags)
+	}
+	input.EnableECSManagedTags = aws.ToBool(svc.EnableECSManagedTags)
+
 	return input, nil
+}
+
+// ecsTags turns a tag map into ECS tags, sorted by key so requests are stable.
+func ecsTags(tags map[string]string) []types.Tag {
+	if len(tags) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(tags))
+	for k := range tags {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]types.Tag, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, types.Tag{Key: aws.String(k), Value: aws.String(tags[k])})
+	}
+	return out
+}
+
+// missingTags returns the desired tags the current service lacks or has with
+// another value. Tags the manifest does not name are left alone.
+func (r *ServiceResource) missingTags() map[string]string {
+	if r.Desired == nil || len(r.Desired.Tags) == 0 {
+		return nil
+	}
+	current := map[string]string{}
+	if r.Current != nil {
+		for _, t := range r.Current.Tags {
+			current[aws.ToString(t.Key)] = aws.ToString(t.Value)
+		}
+	}
+	missing := map[string]string{}
+	for k, v := range r.Desired.Tags {
+		if cv, ok := current[k]; !ok || cv != v {
+			missing[k] = v
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return missing
+}
+
+// HasTagChanges reports whether the service needs a TagResource write.
+func (r *ServiceResource) HasTagChanges() bool {
+	return len(r.missingTags()) > 0
+}
+
+// tagPropagationChanged reports whether the manifest sets propagateTags or
+// enableECSManagedTags to something the running service does not have. Either
+// only reaches tasks started after the change.
+func (r *ServiceResource) tagPropagationChanged() bool {
+	if r.Current == nil || r.Desired == nil {
+		return false
+	}
+	if r.Desired.PropagateTags != "" {
+		current := string(r.Current.PropagateTags)
+		if current == "" {
+			current = string(types.PropagateTagsNone)
+		}
+		if current != r.Desired.PropagateTags {
+			return true
+		}
+	}
+	managed := r.Desired.EnableECSManagedTags
+	return managed != nil && r.Current.EnableECSManagedTags != *managed
 }
 
 func (r *ServiceResource) ToUpdateInput() (*ecs.UpdateServiceInput, error) {
@@ -262,6 +341,14 @@ func (r *ServiceResource) ToUpdateInput() (*ecs.UpdateServiceInput, error) {
 		input.ForceNewDeployment = true
 	}
 	if r.Current != nil && r.capacityProviderStrategyChanged() {
+		input.ForceNewDeployment = true
+	}
+	if svc.PropagateTags != "" {
+		input.PropagateTags = types.PropagateTags(svc.PropagateTags)
+	}
+	input.EnableECSManagedTags = svc.EnableECSManagedTags
+	// Running tasks keep the tags they started with, so replace them.
+	if r.tagPropagationChanged() {
 		input.ForceNewDeployment = true
 	}
 	// ECS does not resume a deployment after its circuit breaker marks it as
@@ -363,7 +450,11 @@ func (m *ServiceManager) discoverService(ctx context.Context, resource *ServiceR
 
 	log.Debug("discovering service", "name", serviceName, "cluster", cluster)
 
-	services, err := m.ecsClient.DescribeServices(ctx, []string{serviceName})
+	describe := m.ecsClient.DescribeServices
+	if len(resource.Desired.Tags) > 0 {
+		describe = m.ecsClient.DescribeServicesWithTags
+	}
+	services, err := describe(ctx, []string{serviceName})
 	if err != nil {
 		if strings.Contains(err.Error(), "MISSING") {
 			return nil
@@ -434,8 +525,13 @@ func (resource *ServiceResource) determineAction() {
 		return
 	}
 
-	if resource.hasChanges() {
+	if resource.PropagationReason != "" || resource.hasChanges() {
 		resource.Action = ServiceActionUpdate
+		return
+	}
+
+	if resource.HasTagChanges() {
+		resource.Action = ServiceActionTag
 		return
 	}
 
@@ -747,7 +843,7 @@ func (resource *ServiceResource) hasChanges() bool {
 		return true
 	}
 
-	return false
+	return resource.tagPropagationChanged()
 }
 
 func taskDefArnMatches(currentArn, desiredArn string) bool {
@@ -793,6 +889,10 @@ func (m *ServiceManager) Update(ctx context.Context, resource *ServiceResource) 
 
 	resource.PreviousDeploymentID = resource.PrimaryDeploymentID()
 	resource.RequireNewDeployment = input.ForceNewDeployment
+	// The first replacement task can start as soon as UpdateService succeeds.
+	if err := m.applyServiceTags(ctx, resource); err != nil {
+		return err
+	}
 
 	updated, err := m.ecsClient.UpdateService(ctx, input)
 	if err != nil {
@@ -801,6 +901,17 @@ func (m *ServiceManager) Update(ctx context.Context, resource *ServiceResource) 
 
 	resource.Current = updated
 	return nil
+}
+
+func (m *ServiceManager) applyServiceTags(ctx context.Context, resource *ServiceResource) error {
+	missing := resource.missingTags()
+	if len(missing) == 0 {
+		return nil
+	}
+	if resource.Current == nil || aws.ToString(resource.Current.ServiceArn) == "" {
+		return fmt.Errorf("cannot tag service %s without its current ARN", resource.Name)
+	}
+	return m.ecsClient.TagResource(ctx, *resource.Current.ServiceArn, ecsTags(missing))
 }
 
 func (m *ServiceManager) Delete(ctx context.Context, resource *ServiceResource) error {
@@ -856,6 +967,10 @@ func (m *ServiceManager) Apply(ctx context.Context, resource *ServiceResource) e
 		}
 	case ServiceActionUpdate:
 		if err := m.Update(ctx, resource); err != nil {
+			return err
+		}
+	case ServiceActionTag:
+		if err := m.applyServiceTags(ctx, resource); err != nil {
 			return err
 		}
 	case ServiceActionDelete:

@@ -2,6 +2,12 @@ package engine
 
 import (
 	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +17,68 @@ import (
 	"github.com/x-qdo/ecsmate/internal/config"
 	"github.com/x-qdo/ecsmate/internal/resources"
 )
+
+func TestExecutor_TagOnlySkipsHooksAndRolloutWait(t *testing.T) {
+	tagged := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if op := r.Header.Get("X-Amz-Target"); !strings.HasSuffix(op, ".TagResource") {
+			t.Errorf("unexpected ECS operation %q for tag-only change", op)
+			http.Error(w, "unexpected call", http.StatusBadRequest)
+			return
+		}
+		select {
+		case tagged <- struct{}{}:
+		default:
+			t.Error("duplicate tag write")
+		}
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		io.WriteString(w, "{}")
+	}))
+	defer server.Close()
+	t.Setenv("AWS_ENDPOINT_URL_ECS", server.URL)
+	t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_CONFIG_FILE", os.DevNull)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", os.DevNull)
+	ctx := context.Background()
+	client, err := awsclient.NewECSClient(ctx, "us-east-1", "cluster")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &resources.ServiceResource{
+		Name:    "web",
+		Current: &types.Service{ServiceArn: aws.String("arn:aws:ecs:us-east-1:123456789012:service/cluster/web")},
+		Desired: &config.Service{
+			Tags: map[string]string{"Tenant": "acme"},
+			Hooks: &config.Hooks{
+				PreHook:  &config.Hook{TaskDefinition: "migration"},
+				PostHook: &config.Hook{TaskDefinition: "migration"},
+			},
+		},
+	}
+	svc.RecalculateAction()
+	plan := &ExecutionPlan{
+		Graph:         NewDependencyGraph(),
+		ServiceLevels: [][]string{{"web"}},
+		TaskDefs:      []*resources.TaskDefResource{{Name: "migration", ResolvedArn: "migration:1"}},
+	}
+	plan.Graph.AddNode("web", svc)
+	executor := NewExecutor(ExecutorConfig{
+		ECSClient:      client,
+		ServiceManager: resources.NewServiceManager(client),
+		Output:         io.Discard,
+		Timeout:        time.Millisecond, // a rollout wait would time out before its first poll
+	})
+	if err := executor.deployServices(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(tagged) != 1 {
+		t.Fatal("expected a service tag write")
+	}
+}
 
 func TestNewExecutor(t *testing.T) {
 	var buf bytes.Buffer

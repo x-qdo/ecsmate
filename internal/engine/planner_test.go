@@ -971,6 +971,60 @@ func TestPlan_HasImageOnlyChanges_PropagatedServiceUpdateIsImageOnly(t *testing.
 	}
 }
 
+func TestPlanner_ServiceTagsWithTaskDefinitionChanges(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		changedTask string
+		wantAction  resources.ServiceAction
+		wantHooks   int
+	}{
+		{"tags only", "", resources.ServiceActionTag, 0},
+		{"tags and service image", "web", resources.ServiceActionUpdate, 1},
+		{"tags and hook image", "migration", resources.ServiceActionUpdate, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			service := &resources.ServiceResource{
+				Name:    "web",
+				Current: &types.Service{},
+				Desired: &config.Service{
+					TaskDefinition: "web",
+					Tags:           map[string]string{"Tenant": "acme"},
+					Hooks:          &config.Hooks{PreHook: &config.Hook{TaskDefinition: "migration"}},
+				},
+			}
+			service.RecalculateAction()
+			state := &resources.DesiredState{Services: map[string]*resources.ServiceResource{"web": service}}
+			if tt.changedTask != "" {
+				state.TaskDefs = map[string]*resources.TaskDefResource{
+					tt.changedTask: {
+						Action:  resources.TaskDefActionUpdate,
+						Current: &types.TaskDefinition{ContainerDefinitions: []types.ContainerDefinition{{Name: aws.String("app"), Image: aws.String("app:v1"), Essential: aws.Bool(true)}}},
+						Desired: &config.TaskDefinition{ContainerDefinitions: []config.ContainerDefinition{{Name: "app", Image: "app:v2", Essential: true}}},
+					},
+				}
+			}
+			plan := NewPlanner().GeneratePlan(state)
+			if plan.HasImageOnlyChanges() {
+				t.Fatal("a plan that writes service tags cannot be image-only")
+			}
+			// The executor recalculates after resolving ingress and task definitions.
+			service.RecalculateAction()
+			if service.Action != tt.wantAction {
+				t.Fatalf("action = %s, want %s", service.Action, tt.wantAction)
+			}
+			for _, entry := range plan.Entries {
+				if entry.Resource == "Service" {
+					if entry.Type != diff.DiffTypeUpdate || len(entry.Hooks) != tt.wantHooks {
+						t.Fatalf("service diff = %s, hooks = %v; want UPDATE and %d hooks", entry.Type, entry.Hooks, tt.wantHooks)
+					}
+					return
+				}
+			}
+			t.Fatal("service update missing from diff")
+		})
+	}
+}
+
 func TestPlan_HasImageOnlyChanges_NonTaskDefPropagationIsNotImageOnly(t *testing.T) {
 	plan := &Plan{
 		State: &resources.DesiredState{
